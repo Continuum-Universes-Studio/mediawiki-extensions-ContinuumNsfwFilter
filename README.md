@@ -1,9 +1,11 @@
-# NSFWFilter MediaWiki Extension
+# Continuum NSFW Filter MediaWiki Extension
 
-Blurs images marked as NSFW in their file description, based on user preference.
+Applies the CCRS maturity tiers to pages and files. General content is unrestricted, X-canonical content uses a logged-out age confirmation stored in `ccrs-x-consent` for 30 days, and XXX content requires a logged-in user with the `Allow XXX content` profile opt-in.
 
-- __Blurs images marked with `[[Category:NSFW Files]]`.  
-- __Respects user preference set in Preferences → Appearance → Files (`displayfiltered`).__
+Legacy `NSFW: true`, `Category:NSFW`, and `Category:NSFW Files` markers are treated as X-canonical. Use `Category:XXX` or an explicit XXX tier marker for the authenticated hard gate.
+
+- __Replaces restricted media with the configured placeholder until the viewer is authorized.__
+- __Keeps the legacy file blur preferences for users who want an additional local blur.__
 - __Internationalized with translations for EN, ES, FR, DE, IT, KO, ZH, JA, PT, RU, UK.__
 
 ## Installation

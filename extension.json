@@ -71,7 +71,8 @@
     }
   },
   "DefaultUserOptions": {
-    "nsfwblurred": 0
+    "nsfwblurred": 0,
+    "ccrs_xxx_opt_in": 0
   },
     "Hooks": {
         "BeforePageDisplay": "ContinuumUniverses\\ContinuumNsfwFilter\\Hooks::onBeforePageDisplay",

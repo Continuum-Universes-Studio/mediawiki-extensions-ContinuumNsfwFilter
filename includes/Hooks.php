@@ -35,6 +35,16 @@ class Hooks {
     private const NSFW_FILE_CATEGORY_DBKEY = 'NSFW_Files'; // Category:NSFW_Files
     private const NSFW_GORE_CATEGORY_DBKEY = 'NSFW_Gore'; // Category:NSFW Gore
     private const NSFW_SEXUAL_CATEGORY_DBKEY = 'NSFW_Sexual'; // Category:NSFW Sexual
+    private const NSFW_NUDITY_CATEGORY_DBKEY = 'NSFW_Nudity'; // Category:NSFW Nudity
+    private const NSFW_ANATOMICAL_CATEGORY_DBKEY = 'NSFW_Anatomical'; // Category:NSFW Anatomical
+    private const NSFW_RISQUE_CATEGORY_DBKEY = 'NSFW_Risque'; // Category:NSFW Risque
+    private const X_CANONICAL_CATEGORY_DBKEY = 'X-canonical';
+    private const XXX_CATEGORY_DBKEY = 'XXX';
+    private const MATURITY_NONE = 'none';
+    private const MATURITY_X_CANONICAL = 'X-canonical';
+    private const MATURITY_XXX = 'XXX';
+    private const X_CONSENT_COOKIE = 'ccrs-x-consent';
+    private const X_CONSENT_MAX_AGE = 2592000;
     private const UNBLUR_RIGHT = 'nsfw-unblur';
     private const PLACEHOLDER_CONFIG = 'NsfwFilterPlaceholderImage';
     private const NSFW_ROBOTS_TAG = 'noindex, noimageindex, noarchive';
@@ -43,11 +53,18 @@ class Hooks {
     private const OPT_UNBLUR           = 'nsfwblurred';
     private const OPT_UNBLUR_GORE      = 'nsfwblurred_gore';
     private const OPT_UNBLUR_SEXUAL    = 'nsfwblurred_sexual';
+    private const OPT_UNBLUR_NUDITY    = 'nsfwblurred_nudity';
+    private const OPT_UNBLUR_ANATOMICAL = 'nsfwblurred_anatomical';
+    private const OPT_UNBLUR_RISQUE    = 'nsfwblurred_risque';
     private const OPT_BIRTHDATE        = 'nsfw_birthdate';
     private const OPT_BIRTHDATE_LEGACY = 'nsfw_birthyear';
+    private const OPT_XXX_OPT_IN      = 'ccrs_xxx_opt_in';
 
     private const PREF_GORE = 'gore';
     private const PREF_SEXUAL = 'sexual';
+    private const PREF_NUDITY = 'nudity';
+    private const PREF_ANATOMICAL = 'anatomical';
+    private const PREF_RISQUE = 'risque';
 
     private const MIN_AGE = 18;
 
@@ -122,6 +139,11 @@ class Hooks {
 
         $title = $out->getTitle();
         $isContentPage = ( $title && $title->isContentPage() );
+        $pageTier = $isContentPage ? self::getMaturityTier( $title ) : self::MATURITY_NONE;
+        $xConsent = self::hasXConsent( $out->getRequest() );
+        if ( $pageTier === self::MATURITY_X_CANONICAL ) {
+            $out->addVaryHeader( 'Cookie' );
+        }
 
         $userWantsUnblur = self::userWantsUnblur( $services, $user );
 
@@ -130,6 +152,8 @@ class Hooks {
             'wgNSFWUnblur' => $userWantsUnblur,
             'wgNSFWPlaceholderImageUrl' => self::resolvePlaceholderUrl( $services ),
             'wgNSFWProxyScriptUrl' => self::getProxyScriptUrl( $services ),
+            'wgCCRSPageTier' => $pageTier,
+            'wgCCRSXConsent' => $xConsent,
         ] );
 
         // Make your CSS's body override actually work (your CSS checks body.nsfw-unblur)
@@ -137,6 +161,9 @@ class Hooks {
             $out->addBodyClasses( 'nsfw-unblur' );
         } else {
             $out->addInlineScript( self::getSearchPreviewInlineScript() );
+        }
+        if ( $pageTier === self::MATURITY_X_CANONICAL && !$xConsent ) {
+            $out->addInlineScript( self::getXConsentInlineScript() );
         }
 
         self::applyFilePagePlaceholderClass( $out, $userWantsUnblur );
@@ -402,20 +429,45 @@ class Hooks {
 JS;
     }
 
+
+    private static function getXConsentInlineScript(): string {
+        $maxAge = self::X_CONSENT_MAX_AGE;
+        return <<<JS
+( function () {
+    'use strict';
+    function grantConsent() {
+        document.cookie = 'ccrs-x-consent=1; Max-Age={$maxAge}; Path=/; SameSite=Lax';
+        window.location.reload();
+    }
+    document.addEventListener( 'click', function ( event ) {
+        var button = event.target && event.target.closest ?
+            event.target.closest( '[data-ccrs-x-consent]' ) : null;
+        if ( button ) {
+            event.preventDefault();
+            grantConsent();
+        }
+    } );
+}() );
+JS;
+    }
+
     private static function shouldRestrictPageContent( MediaWikiServices $services, OutputPage $out ): bool {
         $title = $out->getTitle();
         if ( !$title || !$title->isContentPage() ) {
             return false;
         }
 
-        $action = $out->getRequest()->getVal( 'action', 'view' );
-        if ( $action !== 'view' ) {
+        if ( $out->getRequest()->getVal( 'action', 'view' ) !== 'view' ) {
             return false;
         }
 
-        $requirements = self::getContentTitleVisibilityRequirements( $title );
-        return self::hasAnyNsfwRequirements( $requirements )
-            && !self::userMeetsNsfwRequirements( $services, $out->getUser(), $requirements );
+        $tier = self::getMaturityTier( $title );
+        if ( $tier === self::MATURITY_XXX ) {
+            return !self::userCanViewXxx( $services, $out->getUser() );
+        }
+
+        return $tier === self::MATURITY_X_CANONICAL
+            && !self::hasXConsent( $out->getRequest() );
     }
 
     public static function onOutputPageBeforeHTML( OutputPage $out, &$text ): void {
@@ -428,8 +480,17 @@ JS;
         $text = self::rewriteNsfwImgAuthUrlsInHtml( $text );
         $text = self::rewriteNsfwMediaUrlsInHtml( $text );
         $text = self::rewriteNsfwDomAttributesInHtml( $text );
-        
+
         $title = $out->getTitle();
+        if (
+            $title instanceof Title
+            && $title->isContentPage()
+            && self::getMaturityTier( $title ) === self::MATURITY_X_CANONICAL
+            && self::hasXConsent( $out->getRequest() )
+            && strpos( $text, 'ccrs-rating-banner' ) === false
+        ) {
+            $text = self::buildRatingBannerHtml( $title ) . $text;
+        }
         if (
             $title
             && $title->inNamespace( NS_FILE )
@@ -479,20 +540,61 @@ JS;
         }
     }
 
+    private static function buildRatingBannerHtml( Title $title ): string {
+        $tier = self::getMaturityTier( $title );
+        $badge = Html::rawElement(
+            'div',
+            [ 'class' => 'ccrs-rating-badge', 'aria-label' => 'CCRS ' . $tier ],
+            Html::element( 'span', [ 'class' => 'ccrs-rating-badge__mark' ], $tier === self::MATURITY_XXX ? 'XXX' : 'X' ) .
+            Html::element( 'span', [ 'class' => 'ccrs-rating-badge__label' ], 'CCRS ' . $tier )
+        );
+        return Html::rawElement(
+            'div',
+            [ 'class' => 'ccrs-rating-banner', 'role' => 'note' ],
+            $badge . Html::element( 'span', [ 'class' => 'ccrs-rating-descriptors' ], implode( ' | ', self::getTierDescriptors( $title ) ) )
+        );
+    }
+
     private static function buildRestrictedPageHtml( OutputPage $out ): string {
-        $content = Html::element(
+        $title = $out->getTitle();
+        $tier = $title instanceof Title ? self::getMaturityTier( $title ) : self::MATURITY_X_CANONICAL;
+        $isX = $tier === self::MATURITY_X_CANONICAL;
+        $descriptors = $title instanceof Title ? self::getTierDescriptors( $title ) : [ 'Adult Themes' ];
+
+        $content = Html::rawElement(
+            'div',
+            [ 'class' => 'ccrs-rating-badge', 'aria-label' => 'CCRS ' . $tier ],
+            Html::element( 'span', [ 'class' => 'ccrs-rating-badge__mark' ], $isX ? 'X' : 'XXX' ) .
+            Html::element( 'span', [ 'class' => 'ccrs-rating-badge__label' ], 'CCRS ' . $tier )
+        );
+        $content .= Html::element( 'p', [ 'class' => 'ccrs-rating-descriptors' ], implode( ' | ', $descriptors ) );
+        $content .= Html::element(
             'h2',
             [ 'class' => 'nsfw-page-restriction__title' ],
-            wfMessage( 'nsfwblur-page-restricted-title' )->text()
+            wfMessage( $isX ? 'ccrs-x-gate-title' : 'ccrs-xxx-gate-title' )->text()
         );
-
         $content .= Html::element(
             'p',
             [ 'class' => 'nsfw-page-restriction__body' ],
-            wfMessage( 'nsfwblur-page-restricted-body' )->text()
+            wfMessage( $isX ? 'ccrs-x-gate-body' : 'ccrs-xxx-gate-body' )->text()
         );
 
-        if ( $out->getUser()->isRegistered() ) {
+        if ( $isX ) {
+            $content .= Html::rawElement(
+                'button',
+                [
+                    'type' => 'button',
+                    'class' => 'mw-ui-button mw-ui-progressive ccrs-x-consent-button',
+                    'data-ccrs-x-consent' => '1',
+                ],
+                wfMessage( 'ccrs-x-gate-confirm' )->text()
+            );
+        } else {
+            $content .= Html::element(
+                'p',
+                [ 'class' => 'nsfw-page-restriction__tip' ],
+                wfMessage( 'ccrs-xxx-gate-login' )->text()
+            );
             $content .= Html::rawElement(
                 'p',
                 [ 'class' => 'nsfw-page-restriction__actions' ],
@@ -500,31 +602,25 @@ JS;
                     'a',
                     [
                         'class' => 'nsfw-page-restriction__link',
-                        'href' => SpecialPage::getTitleFor( 'Preferences' )->getLocalURL( [
-                            'mw-prefsection' => 'rendering/files'
-                        ] )
+                        'href' => SpecialPage::getTitleFor( 'Userlogin' )->getLocalURL( [
+                            'returnto' => $out->getTitle()->getLocalURL(),
+                        ] ),
                     ],
-                    wfMessage( 'nsfwblur-page-restricted-settings' )->text()
+                    wfMessage( 'userlogin' )->text()
                 )
-            );
-
-            $content .= Html::element(
-                'p',
-                [ 'class' => 'nsfw-page-restriction__tip' ],
-                wfMessage( 'nsfwblur-toggle-tip' )->text()
             );
         }
 
         return Html::rawElement(
             'div',
             [
-                'class' => 'mw-message-box mw-message-box-warning nsfw-page-restriction',
-                'role' => 'note'
+                'class' => 'mw-message-box mw-message-box-warning nsfw-page-restriction ccrs-age-gate',
+                'role' => 'dialog',
+                'aria-label' => wfMessage( $isX ? 'ccrs-x-gate-title' : 'ccrs-xxx-gate-title' )->text(),
             ],
             $content
         );
     }
-
 
     /* ============================================================
      *  OUTPUTPAGE PARSEROUTPUT (CONTENT PAGES) — AUTHORITATIVE LIST
@@ -1393,6 +1489,47 @@ JS;
             'validation-callback' => [ self::class, 'validateNsfwUnblurPreference' ],
         ];
 
+        $preferences[self::OPT_UNBLUR_NUDITY] = [
+            'type'          => 'toggle',
+            'label-message' => 'tog-nsfwblurred-nudity',
+            'section'       => 'rendering/files',
+            'default'       => self::getEffectiveUserCategoryPreference( $services, $user, self::PREF_NUDITY ),
+            'disabled'      => !$canSeeNSFW,
+            'help-message'  => !$canSeeNSFW ? 'nsfwblur-pref-nsfw-access' : null,
+            'validation-callback' => [ self::class, 'validateNsfwUnblurPreference' ],
+        ];
+
+        $preferences[self::OPT_UNBLUR_ANATOMICAL] = [
+            'type'          => 'toggle',
+            'label-message' => 'tog-nsfwblurred-anatomical',
+            'section'       => 'rendering/files',
+            'default'       => self::getEffectiveUserCategoryPreference( $services, $user, self::PREF_ANATOMICAL ),
+            'disabled'      => !$canSeeNSFW,
+            'help-message'  => !$canSeeNSFW ? 'nsfwblur-pref-nsfw-access' : null,
+            'validation-callback' => [ self::class, 'validateNsfwUnblurPreference' ],
+        ];
+
+        $preferences[self::OPT_UNBLUR_RISQUE] = [
+            'type'          => 'toggle',
+            'label-message' => 'tog-nsfwblurred-risque',
+            'section'       => 'rendering/files',
+            'default'       => self::getEffectiveUserCategoryPreference( $services, $user, self::PREF_RISQUE ),
+            'disabled'      => !$canSeeNSFW,
+            'help-message'  => !$canSeeNSFW ? 'nsfwblur-pref-nsfw-access' : null,
+            'validation-callback' => [ self::class, 'validateNsfwUnblurPreference' ],
+        ];
+
+        $preferences[self::OPT_XXX_OPT_IN] = [
+            'type'          => 'toggle',
+            'label-message' => 'ccrs-xxx-opt-in-label',
+            'help-message'  => 'ccrs-xxx-opt-in-help',
+            'section'       => 'rendering/files',
+            'default'       => $user->isRegistered()
+                ? (bool)$services->getUserOptionsLookup()->getOption( $user, self::OPT_XXX_OPT_IN, 0 )
+                : false,
+            'disabled'      => !$user->isRegistered(),
+        ];
+
         return true;
     }
 
@@ -1633,7 +1770,18 @@ JS;
             if ( $user instanceof User ) {
                 $prefs = self::getEffectiveUserNsfwPreferences( $services, $user );
                 $confstr .= '!nsfw:g' . (int)$prefs[self::PREF_GORE]
-                    . 's' . (int)$prefs[self::PREF_SEXUAL];
+                    . 's' . (int)$prefs[self::PREF_SEXUAL]
+                    . 'n' . (int)$prefs[self::PREF_NUDITY]
+                    . 'a' . (int)$prefs[self::PREF_ANATOMICAL]
+                    . 'r' . (int)$prefs[self::PREF_RISQUE];
+            }
+            $confstr .= '!ccrs-x:' . (int)self::hasXConsent( RequestContext::getMain()->getRequest() );
+            if ( $user instanceof User ) {
+                $confstr .= '!ccrs-xxx:' . (int)$services->getUserOptionsLookup()->getOption(
+                    $user,
+                    self::OPT_XXX_OPT_IN,
+                    0
+                );
             }
         } catch ( \Throwable $e ) {
             // ignore
@@ -1657,6 +1805,9 @@ JS;
                 $options[self::OPT_UNBLUR] = 0;
                 $options[self::OPT_UNBLUR_GORE] = 0;
                 $options[self::OPT_UNBLUR_SEXUAL] = 0;
+                $options[self::OPT_UNBLUR_NUDITY] = 0;
+                $options[self::OPT_UNBLUR_ANATOMICAL] = 0;
+                $options[self::OPT_UNBLUR_RISQUE] = 0;
                 return;
             }
 
@@ -1774,35 +1925,153 @@ JS;
         );
     }
 
+    public static function normalizeMaturityTier( $value ): string {
+        $value = strtolower( trim( (string)$value ) );
+        if ( in_array( $value, [ 'xxx', 'pornographic', 'explicit' ], true ) ) {
+            return self::MATURITY_XXX;
+        }
+        if ( in_array( $value, [ 'x', 'x-canonical', 'xcanonical', 'nsfw' ], true ) ) {
+            return self::MATURITY_X_CANONICAL;
+        }
+        return self::MATURITY_NONE;
+    }
+
+    public static function hasXConsent( $request ): bool {
+        if ( !is_object( $request ) || !method_exists( $request, 'getCookie' ) ) {
+            return false;
+        }
+        return (string)$request->getCookie( self::X_CONSENT_COOKIE, '' ) === '1';
+    }
+
+    private static function userCanViewXxx( MediaWikiServices $services, User $user ): bool {
+        return $user->isRegistered()
+            && (bool)$services->getUserOptionsLookup()->getOption( $user, self::OPT_XXX_OPT_IN, 0 );
+    }
+
+    private static function getTierDescriptors( Title $title ): array {
+        $descriptors = [];
+        if (
+            self::titleHasCategory( $title, self::NSFW_SEXUAL_CATEGORY_DBKEY )
+            || self::titleHasCategory( $title, self::X_CANONICAL_CATEGORY_DBKEY )
+        ) {
+            $descriptors[] = 'Sexual Nudity';
+        }
+        if ( self::titleHasCategory( $title, self::NSFW_NUDITY_CATEGORY_DBKEY ) ) {
+            $descriptors[] = 'Nudity';
+        }
+        if ( self::titleHasCategory( $title, self::NSFW_RISQUE_CATEGORY_DBKEY ) ) {
+            $descriptors[] = 'Risque';
+        }
+        if ( self::titleHasCategory( $title, self::NSFW_GORE_CATEGORY_DBKEY ) ) {
+            $descriptors[] = 'Graphic Violence';
+        }
+        if ( $descriptors === [] ) {
+            $descriptors[] = 'Adult Themes';
+        }
+        if ( self::titleHasCategory( $title, self::NSFW_ANATOMICAL_CATEGORY_DBKEY )
+            || ( self::getMaturityTier( $title ) === self::MATURITY_X_CANONICAL
+                && self::titleHasCategory( $title, self::X_CANONICAL_CATEGORY_DBKEY ) ) ) {
+            $descriptors[] = 'Anatomical Detail';
+        }
+        return array_values( array_unique( $descriptors ) );
+    }
+
+    private static function contentTitleMaturityMarker( Title $title ): string {
+        static $memo = [];
+        $cacheKey = $title->getPrefixedDBkey();
+        if ( array_key_exists( $cacheKey, $memo ) ) {
+            return $memo[$cacheKey];
+        }
+        try {
+            $services = MediaWikiServices::getInstance();
+            $rev = $services->getRevisionLookup()->getRevisionByTitle( $title );
+            if ( $rev ) {
+                $content = $rev->getContent( SlotRecord::MAIN, RevisionRecord::FOR_PUBLIC );
+                if ( $content ) {
+                    $handler = $services->getContentHandlerFactory()->getContentHandler( $content->getModel() );
+                    $text = $handler->serializeContent( $content );
+                    if ( is_string( $text ) ) {
+                        if ( preg_match( '/(?:__NSFW_XXX__|__XXX__|NSFW\\s*[:=]\\s*(?:true|1).*tier\\s*[:=]\\s*["\\\']?XXX|tier\\s*[:=]\\s*["\\\']?XXX)/i', $text ) ) {
+                            return self::MATURITY_XXX;
+                        }
+                        if ( preg_match( '/(?:__NSFW__|__NSFW_X__|__X_CANONICAL__|NSFW\\s*[:=]\\s*(?:true|1)|tier\\s*[:=]\\s*["\\\']?(?:X|X-canonical))/i', $text ) ) {
+                            return self::MATURITY_X_CANONICAL;
+                        }
+                    }
+                }
+            }
+        } catch ( \Throwable $e ) {
+        }
+        return $memo[$cacheKey] = self::MATURITY_NONE;
+    }
+
+    public static function getMaturityTier( Title $title ): string {
+        if ( !$title ) {
+            return self::MATURITY_NONE;
+        }
+        if ( self::titleHasCategory( $title, self::XXX_CATEGORY_DBKEY ) ) {
+            return self::MATURITY_XXX;
+        }
+        $markerTier = $title->inNamespace( NS_FILE )
+            ? self::fileTitleMaturityMarker( $title )
+            : self::contentTitleMaturityMarker( $title );
+        if ( $markerTier !== self::MATURITY_NONE ) {
+            return $markerTier;
+        }
+        if (
+            self::titleHasCategory( $title, self::X_CANONICAL_CATEGORY_DBKEY )
+            || self::titleHasCategory( $title, self::NSFW_FILE_CATEGORY_DBKEY )
+            || self::titleHasCategory( $title, self::NSFW_CATEGORY_DBKEY )
+            || self::titleHasCategory( $title, self::NSFW_GORE_CATEGORY_DBKEY )
+            || self::titleHasCategory( $title, self::NSFW_SEXUAL_CATEGORY_DBKEY )
+            || self::titleHasCategory( $title, self::NSFW_NUDITY_CATEGORY_DBKEY )
+            || self::titleHasCategory( $title, self::NSFW_ANATOMICAL_CATEGORY_DBKEY )
+            || self::titleHasCategory( $title, self::NSFW_RISQUE_CATEGORY_DBKEY )
+        ) {
+            return self::MATURITY_X_CANONICAL;
+        }
+        return self::MATURITY_NONE;
+    }
+
     private static function getAllNsfwPreferenceFlags(): array {
         return [
             self::PREF_GORE,
             self::PREF_SEXUAL,
+            self::PREF_NUDITY,
+            self::PREF_ANATOMICAL,
+            self::PREF_RISQUE,
         ];
     }
 
     private static function buildEmptyNsfwRequirements(): array {
         return [
+            'tier' => self::MATURITY_NONE,
             self::PREF_GORE => false,
             self::PREF_SEXUAL => false,
+            self::PREF_NUDITY => false,
+            self::PREF_ANATOMICAL => false,
+            self::PREF_RISQUE => false,
         ];
     }
 
     private static function buildAllNsfwRequirements(): array {
         return [
+            'tier' => self::MATURITY_X_CANONICAL,
             self::PREF_GORE => true,
             self::PREF_SEXUAL => true,
+            self::PREF_NUDITY => true,
+            self::PREF_ANATOMICAL => true,
+            self::PREF_RISQUE => true,
         ];
     }
 
     private static function hasAnyNsfwRequirements( array $requirements ): bool {
-        foreach ( self::getAllNsfwPreferenceFlags() as $flag ) {
-            if ( !empty( $requirements[$flag] ) ) {
-                return true;
-            }
-        }
-
-        return false;
+        return self::normalizeMaturityTier( $requirements['tier'] ?? self::MATURITY_NONE ) !== self::MATURITY_NONE
+            || !empty( $requirements[self::PREF_GORE] )
+            || !empty( $requirements[self::PREF_SEXUAL] )
+            || !empty( $requirements[self::PREF_NUDITY] )
+            || !empty( $requirements[self::PREF_ANATOMICAL] )
+            || !empty( $requirements[self::PREF_RISQUE] );
     }
 
     private static function userHasEnabledAllNsfwPreferences( array $preferences ): bool {
@@ -1821,6 +2090,12 @@ JS;
                 return self::OPT_UNBLUR_GORE;
             case self::PREF_SEXUAL:
                 return self::OPT_UNBLUR_SEXUAL;
+            case self::PREF_NUDITY:
+                return self::OPT_UNBLUR_NUDITY;
+            case self::PREF_ANATOMICAL:
+                return self::OPT_UNBLUR_ANATOMICAL;
+            case self::PREF_RISQUE:
+                return self::OPT_UNBLUR_RISQUE;
             default:
                 return null;
         }
@@ -1885,76 +2160,95 @@ JS;
         User $user,
         array $requirements
     ): bool {
-        if ( !self::hasAnyNsfwRequirements( $requirements ) ) {
+        $tier = self::normalizeMaturityTier( $requirements['tier'] ?? self::MATURITY_NONE );
+        if ( $tier === self::MATURITY_NONE && !self::hasAnyNsfwRequirements( $requirements ) ) {
             return true;
         }
-
-        if (
-            !$user->isRegistered()
-            || !self::isUserAllowedToUnblur( $services, $user )
-        ) {
+        if ( $tier === self::MATURITY_XXX ) {
+            if ( !self::userCanViewXxx( $services, $user ) ) {
+                return false;
+            }
+        } elseif ( $tier === self::MATURITY_X_CANONICAL ) {
+            if ( !self::hasXConsent( RequestContext::getMain()->getRequest() ) ) {
+                return false;
+            }
+        } elseif ( $tier !== self::MATURITY_NONE ) {
             return false;
         }
 
-        $preferences = self::getEffectiveUserNsfwPreferences( $services, $user );
         foreach ( self::getAllNsfwPreferenceFlags() as $flag ) {
-            if ( !empty( $requirements[$flag] ) && empty( $preferences[$flag] ) ) {
+            if ( !empty( $requirements[$flag] )
+                && !self::getEffectiveUserCategoryPreference( $services, $user, $flag ) ) {
                 return false;
             }
         }
-
         return true;
     }
 
     private static function getFileTitleVisibilityRequirements( Title $fileTitle ): array {
-        static $memo = [];
-
         if ( !$fileTitle->inNamespace( NS_FILE ) ) {
             return self::buildEmptyNsfwRequirements();
         }
+        $tier = self::getMaturityTier( $fileTitle );
+        $requirements = self::buildEmptyNsfwRequirements();
+        $requirements['tier'] = $tier;
+        if ( self::titleHasCategory( $fileTitle, self::NSFW_GORE_CATEGORY_DBKEY ) ) {
+            $requirements[self::PREF_GORE] = true;
+        }
+        if ( self::titleHasCategory( $fileTitle, self::NSFW_SEXUAL_CATEGORY_DBKEY ) ) {
+            $requirements[self::PREF_SEXUAL] = true;
+        }
+        if ( self::titleHasCategory( $fileTitle, self::NSFW_NUDITY_CATEGORY_DBKEY ) ) {
+            $requirements[self::PREF_NUDITY] = true;
+        }
+        if ( self::titleHasCategory( $fileTitle, self::NSFW_ANATOMICAL_CATEGORY_DBKEY ) ) {
+            $requirements[self::PREF_ANATOMICAL] = true;
+        }
+        if ( self::titleHasCategory( $fileTitle, self::NSFW_RISQUE_CATEGORY_DBKEY ) ) {
+            $requirements[self::PREF_RISQUE] = true;
+        }
+        return $requirements;
+    }
 
+    private static function getContentTitleVisibilityRequirements( Title $title ): array {
+        if ( !$title || !$title->isContentPage() ) {
+            return self::buildEmptyNsfwRequirements();
+        }
+        $requirements = self::buildEmptyNsfwRequirements();
+        $requirements['tier'] = self::getMaturityTier( $title );
+        return $requirements;
+    }
+
+    private static function fileTitleMaturityMarker( Title $fileTitle ): string {
+        static $memo = [];
         $cacheKey = $fileTitle->getPrefixedDBkey();
         if ( array_key_exists( $cacheKey, $memo ) ) {
             return $memo[$cacheKey];
         }
-
-        if (
-            self::fileTitleHasNsfwMarker( $fileTitle )
-            || self::titleHasCategory( $fileTitle, self::NSFW_FILE_CATEGORY_DBKEY )
-            || self::titleHasCategory( $fileTitle, self::NSFW_CATEGORY_DBKEY )
-        ) {
-            return $memo[$cacheKey] = self::buildAllNsfwRequirements();
+        if ( !$fileTitle->inNamespace( NS_FILE ) ) {
+            return $memo[$cacheKey] = self::MATURITY_NONE;
         }
-
-        $requirements = self::buildEmptyNsfwRequirements();
-        if ( self::titleHasCategory( $fileTitle, self::NSFW_GORE_CATEGORY_DBKEY ) ) {
-            $requirements[self::PREF_GORE] = true;
+        try {
+            $services = MediaWikiServices::getInstance();
+            $rev = $services->getRevisionLookup()->getRevisionByTitle( $fileTitle );
+            if ( $rev ) {
+                $content = $rev->getContent( SlotRecord::MAIN, RevisionRecord::FOR_PUBLIC );
+                if ( $content ) {
+                    $handler = $services->getContentHandlerFactory()->getContentHandler( $content->getModel() );
+                    $text = $handler->serializeContent( $content );
+                    if ( is_string( $text ) ) {
+                        if ( preg_match( '/(?:__NSFW_XXX__|__XXX__|tier\\s*[:=]\\s*["\\\']?XXX)/i', $text ) ) {
+                            return $memo[$cacheKey] = self::MATURITY_XXX;
+                        }
+                        if ( preg_match( '/(?:__NSFW__|__NSFW_X__|__X_CANONICAL__|NSFW\\s*[:=]\\s*(?:true|1)|tier\\s*[:=]\\s*["\\\']?(?:X|X-canonical))/i', $text ) ) {
+                            return $memo[$cacheKey] = self::MATURITY_X_CANONICAL;
+                        }
+                    }
+                }
+            }
+        } catch ( \Throwable $e ) {
         }
-
-        if ( self::titleHasCategory( $fileTitle, self::NSFW_SEXUAL_CATEGORY_DBKEY ) ) {
-            $requirements[self::PREF_SEXUAL] = true;
-        }
-
-        return $memo[$cacheKey] = $requirements;
-    }
-
-    private static function getContentTitleVisibilityRequirements( Title $title ): array {
-        static $memo = [];
-
-        if ( !$title || !$title->isContentPage() ) {
-            return self::buildEmptyNsfwRequirements();
-        }
-
-        $cacheKey = $title->getPrefixedDBkey();
-        if ( array_key_exists( $cacheKey, $memo ) ) {
-            return $memo[$cacheKey];
-        }
-
-        if ( self::titleHasCategory( $title, self::NSFW_CATEGORY_DBKEY ) ) {
-            return $memo[$cacheKey] = self::buildAllNsfwRequirements();
-        }
-
-        return $memo[$cacheKey] = self::buildEmptyNsfwRequirements();
+        return $memo[$cacheKey] = self::MATURITY_NONE;
     }
 
     private static function fileTitleHasNsfwMarker( Title $fileTitle ): bool {
@@ -2926,6 +3220,41 @@ JS;
 
     private static function getEarlyInlineCss(): string {
         return <<<'CSS'
+.ccrs-rating-banner {
+    align-items: center;
+    display: flex;
+    gap: 0.75rem;
+    margin: 0 0 1rem;
+}
+.ccrs-age-gate {
+    border-left: 0.35rem solid #7f1d1d;
+    padding: 1.5rem;
+}
+.ccrs-rating-badge {
+    align-items: center;
+    display: inline-flex;
+    gap: 0.5rem;
+    margin-bottom: 0.5rem;
+}
+.ccrs-rating-badge__mark {
+    align-items: center;
+    background: linear-gradient(135deg, #5d0f16, #a62b35);
+    border: 1px solid #d6a3a8;
+    border-radius: 0.2rem;
+    color: #fff;
+    display: inline-flex;
+    font-size: 1.4rem;
+    font-weight: 700;
+    height: 2rem;
+    justify-content: center;
+    width: 2rem;
+}
+.ccrs-rating-badge__label {
+    font-weight: 700;
+}
+.ccrs-rating-descriptors {
+    font-style: italic;
+}
 body.nsfw-page-restricted .nsfw-page-restriction {
     margin: 1.5rem auto;
     max-width: 48rem;
