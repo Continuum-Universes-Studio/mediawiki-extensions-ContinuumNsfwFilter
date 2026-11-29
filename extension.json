@@ -23,7 +23,21 @@
   },
   "AutoloadClasses": {
     "ContinuumUniverses\\ContinuumNsfwFilter\\MarkExistingUsersNsfwUnblur": "maintenance/markExistingUsersNsfwUnblur.php",
-    "ContinuumUniverses\\ContinuumNsfwFilter\\Hooks": "includes/Hooks.php"
+    "ContinuumUniverses\\ContinuumNsfwFilter\\Hooks": "includes/Hooks.php",
+    "ContinuumUniverses\\ContinuumNsfwFilter\\EchoHooks": "includes/EchoHooks.php",
+    "ContinuumUniverses\\ContinuumNsfwFilter\\AgeVerificationEchoPresentationModel": "includes/AgeVerificationEchoPresentationModel.php",
+    "ContinuumUniverses\\ContinuumNsfwFilter\\SpecialUserAgeVerification": "includes/specials/SpecialUserAgeVerification.php",
+    "ContinuumUniverses\\ContinuumNsfwFilter\\SpecialAgeVerificationQueue": "includes/specials/SpecialAgeVerificationQueue.php"
+  },
+  "AutoloadNamespaces": {
+    "ContinuumUniverses\\ContinuumNsfwFilter\\": "includes/"
+  },
+  "ServiceWiringFiles": [
+    "includes/ServiceWiring.php"
+  ],
+  "SpecialPages": {
+    "UserAgeVerification": "ContinuumUniverses\\ContinuumNsfwFilter\\SpecialUserAgeVerification",
+    "AgeVerificationQueue": "ContinuumUniverses\\ContinuumNsfwFilter\\SpecialAgeVerificationQueue"
   },
   "MessagesDirs": {
     "ContinuumUniverses\\ContinuumNsfwFilter": [
@@ -31,17 +45,29 @@
     ]
   },
   "AvailableRights": [
-    "nsfw-unblur"
+    "nsfw-unblur",
+    "nsfwfilter-review-age"
   ],
   "GroupPermissions": {
     "adultreader": {
       "nsfw-unblur": true
     },
     "sysop": {
-      "nsfw-unblur": true
+      "nsfw-unblur": true,
+      "nsfwfilter-review-age": true
     },
     "bureaucrat":{
-      "nsfw-unblur": true
+      "nsfw-unblur": true,
+      "nsfwfilter-review-age": true
+    },
+    "ageadmin": {
+      "nsfwfilter-review-age": true
+    },
+    "loremaster": {
+      "nsfwfilter-review-age": true
+    },
+    "loremaster-supreme": {
+      "nsfwfilter-review-age": true
     }
   },
   "DefaultUserOptions": {
@@ -58,6 +84,9 @@
         "ParserOutput": "ContinuumUniverses\\ContinuumNsfwFilter\\Hooks::onParserOutput",
 
         "SpecialPageBeforeExecute": "ContinuumUniverses\\ContinuumNsfwFilter\\Hooks::onSpecialPageBeforeExecute",
+        "SpecialPage_initList": "ContinuumUniverses\\ContinuumNsfwFilter\\Hooks::onSpecialPageInitList",
+        "BeforeCreateEchoEvent": "ContinuumUniverses\\ContinuumNsfwFilter\\EchoHooks::onBeforeCreateEchoEvent",
+        "LoadExtensionSchemaUpdates": "ContinuumUniverses\\ContinuumNsfwFilter\\Hooks::onLoadExtensionSchemaUpdates",
         "SpecialSearchResultsAppend": "ContinuumUniverses\\ContinuumNsfwFilter\\Hooks::onSpecialSearchResultsAppend",
         "SearchResultProvideThumbnail": "ContinuumUniverses\\ContinuumNsfwFilter\\Hooks::onSearchResultProvideThumbnail",
         "ShowSearchHit": "ContinuumUniverses\\ContinuumNsfwFilter\\Hooks::onShowSearchHit",

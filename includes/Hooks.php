@@ -14,6 +14,8 @@ use MediaWiki\Pager\ImageListPager;
 use MediaWiki\Pager\NewFilesPager;
 use MediaWiki\Parser\ParserOutput;
 use MediaWiki\Parser\ParserOutputLinkTypes;
+use MediaWiki\Registration\ExtensionRegistry;
+use MediaWiki\Installer\DatabaseUpdater;
 use MediaWiki\Request\ContentSecurityPolicy;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Revision\SlotRecord;
@@ -53,11 +55,33 @@ class Hooks {
         return self::MIN_AGE;
     }
 
+    public static function onLoadExtensionSchemaUpdates( DatabaseUpdater $updater ): void {
+        $dbType = $updater->getDB()->getType();
+        $schema = dirname( __DIR__ ) . '/sql/mysql/age_verification.sql';
+        if ( $dbType === 'postgres' ) {
+            $schema = dirname( __DIR__ ) . '/sql/postgres/age_verification.sql';
+        } elseif ( $dbType === 'sqlite' ) {
+            $schema = dirname( __DIR__ ) . '/sql/sqlite/age_verification.sql';
+        }
+
+        $updater->addExtensionTable( 'nsfw_age_verification', $schema );
+    }
+
     public static function normalizeBirthDateValue( string $value ): ?string {
         $value = trim( $value );
 
         if ( preg_match( '/^\d{4}-\d{2}-\d{2}$/', $value ) ) {
-            return $value;
+            $date = \DateTimeImmutable::createFromFormat( '!Y-m-d', $value );
+            $errors = \DateTimeImmutable::getLastErrors();
+            if (
+                $date
+                && $date->format( 'Y-m-d' ) === $value
+                && ( !is_array( $errors ) || ( $errors['warning_count'] === 0 && $errors['error_count'] === 0 ) )
+            ) {
+                return $value;
+            }
+
+            return null;
         }
         if ( preg_match( '/^\d{4}$/', $value ) ) {
             return $value . '-01-01';
@@ -1215,6 +1239,16 @@ JS;
         // replacement now happens later through the NSFW proxy endpoint.
     }
 
+	public static function onSpecialPageInitList( array &$list ): void {
+		$registry = ExtensionRegistry::getInstance();
+		// OpenIDConnect controls whether this workflow is relevant; neither
+		// authentication extension is responsible for age-verification logic.
+		if ( !$registry->isLoaded( 'OpenID Connect' ) ) {
+			unset( $list['UserAgeVerification'] );
+			unset( $list['AgeVerificationQueue'] );
+		}
+    }
+
     /* ============================================================
      *  PREFERENCES
      * ========================================================== */
@@ -1619,13 +1653,6 @@ JS;
             $birthDateIsAdult = $birthDate !== '' && $birthDate !== null
                 && self::isBirthDateAtLeastMinimumAge( $birthDate );
 
-            if ( $birthDateIsAdult ) {
-                $userGroupManager = $services->getUserGroupManager();
-                if ( !in_array( 'adultreader', $userGroupManager->getUserGroups( $user ), true ) ) {
-                    $userGroupManager->addUserToGroup( $user, 'adultreader' );
-                }
-            }
-
             if ( !$birthDateIsAdult && !self::isUserAllowedToUnblur( $services, $user ) ) {
                 $options[self::OPT_UNBLUR] = 0;
                 $options[self::OPT_UNBLUR_GORE] = 0;
@@ -1688,9 +1715,25 @@ JS;
     }
 
     private static function isUserAllowedToUnblur( MediaWikiServices $services, User $user ): bool {
-        return $user->isRegistered()
-            && self::userHasUnblurRight( $user )
-            && self::isUserOldEnoughForNSFW( $services, $user );
+        if ( !$user->isRegistered() || !self::userHasUnblurRight( $user ) ) {
+            return false;
+        }
+
+        try {
+            $state = $services->get( 'ContinuumNsfwFilter.AgeVerificationService' )->getCurrentState( $user );
+        } catch ( \Throwable $e ) {
+            // Keep existing filtering behavior available while a deployment's
+            // schema update is still pending or temporarily unavailable.
+            $state = null;
+        }
+        if ( $state ) {
+            return $state->nav_status === AgeVerificationStatus::APPROVED;
+        }
+
+        // Preserve access for existing, pre-workflow Adult Reader users. New
+        // users have no legacy fallback and must receive an approval record.
+        return self::isUserOldEnoughForNSFW( $services, $user )
+            && in_array( 'adultreader', $services->getUserGroupManager()->getUserGroups( $user ), true );
     }
 
     private static function userWantsUnblur( MediaWikiServices $services, User $user ): bool {
