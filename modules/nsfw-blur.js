@@ -35,6 +35,10 @@
   const nsfwList = mw.config.get('wgNSFWFilesOnPage') || [];
   const placeholderImageUrl = mw.config.get('wgNSFWPlaceholderImageUrl') || null;
   const proxyScriptUrl = mw.config.get('wgNSFWProxyScriptUrl') || null;
+  const isFilePage = isTruthy(mw.config.get('wgNSFWFilePage'));
+  const currentPageTitle = normalizeFileTitle(
+    String(mw.config.get('wgPageName') || '').replace(/_/g, ' ')
+  );
 
   const nsfwSet = new Set(nsfwList.map(normalizeFileTitle).filter(Boolean));
   console.log('[NSFW] files on page:', mw.config.get('wgNSFWFilesOnPage'));
@@ -194,6 +198,36 @@
     return null;
   }
 
+  function rewriteFilePageImage(img) {
+    if (
+      !isFilePage ||
+      !placeholderImageUrl ||
+      !currentPageTitle ||
+      !img ||
+      img.dataset.nsfwPlaceholderApplied === '1'
+    ) {
+      return;
+    }
+
+    const title = resolveFileTitleFromImg(img);
+    if (!title || title !== currentPageTitle) {
+      return;
+    }
+
+    img.src = placeholderImageUrl;
+    if (img.hasAttribute('srcset')) {
+      img.srcset = '';
+    }
+    if (img.hasAttribute('data-src')) {
+      img.setAttribute('data-src', placeholderImageUrl);
+    }
+    if (img.hasAttribute('data-srcset')) {
+      img.setAttribute('data-srcset', '');
+    }
+
+    img.dataset.nsfwPlaceholderApplied = '1';
+  }
+
 
   // Debug helper (intentionally global)
   window.__resolveNSFWFileTitle = resolveFileTitleFromImg;
@@ -203,7 +237,7 @@
    * ============================== */
 
   function markImageIfNSFW(img) {
-    if (!img || img.classList.contains('nsfw-blur')) return;
+    if (!img || img.classList.contains('nsfw-blur') || img.dataset.nsfwPlaceholderApplied === '1') return;
 
     const title = resolveFileTitleFromImg(img);
     if (!title || !nsfwSet.has(title)) return;
@@ -268,7 +302,10 @@
   }
 
   function scan(root = document) {
-    root.querySelectorAll('img').forEach(markImageIfNSFW);
+    root.querySelectorAll('img').forEach((img) => {
+      rewriteFilePageImage(img);
+      markImageIfNSFW(img);
+    });
     propagateBlurToAnchorImages(root);
     applySearchResultPlaceholders(root);
   }
@@ -284,6 +321,7 @@
           if (!(node instanceof Element)) continue;
 
           if (node.tagName === 'IMG') {
+            rewriteFilePageImage(node);
             markImageIfNSFW(node);
             if (node.matches('img.mw-search-result-thumb') || node.closest('.mw-search-result-thumb')) {
               rewriteSearchResultThumb(node);

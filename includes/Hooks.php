@@ -1,5 +1,5 @@
 <?php
-namespace ContinuumNsfwFilter;
+namespace ContinuumUniverses\ContinuumNsfwFilter;
 
 if ( !defined( 'MEDIAWIKI' ) ) {
     die();
@@ -51,6 +51,45 @@ class Hooks {
 
     private const MIN_AGE = 18;
 
+    public static function getMinimumAge(): int {
+        return self::MIN_AGE;
+    }
+
+    public static function normalizeBirthDateValue( string $value ): ?string {
+        $value = trim( $value );
+
+        if ( preg_match( '/^\d{4}-\d{2}-\d{2}$/', $value ) ) {
+            return $value;
+        }
+        if ( preg_match( '/^\d{4}$/', $value ) ) {
+            return $value . '-01-01';
+        }
+
+        foreach ( [ 'm-d-Y', 'm/d/Y', 'n-j-Y', 'n/j/Y', 'Y/m/d' ] as $format ) {
+            $date = \DateTimeImmutable::createFromFormat( '!' . $format, $value );
+            if ( $date && $date->format( $format ) === $value ) {
+                return $date->format( 'Y-m-d' );
+            }
+        }
+
+        return null;
+    }
+
+    public static function isBirthDateAtLeastMinimumAge( string $value ): bool {
+        $normalized = self::normalizeBirthDateValue( $value );
+        if ( $normalized === null ) {
+            return false;
+        }
+
+        $birth = new \DateTimeImmutable( $normalized );
+        $ageThreshold = $birth->modify( '+' . self::getMinimumAge() . ' years' );
+        if ( $ageThreshold === false ) {
+            return false;
+        }
+
+        return $ageThreshold <= new \DateTimeImmutable( 'today' );
+    }
+
     /* ============================================================
      *  PAGE DISPLAY
      * ========================================================== */
@@ -77,6 +116,9 @@ class Hooks {
         } else {
             $out->addInlineScript( self::getSearchPreviewInlineScript() );
         }
+
+        self::applyFilePagePlaceholderClass( $out, $userWantsUnblur );
+        self::filterPageImagesOpenGraphMeta( $out, $services, $user );
 
         if ( $isContentPage ) {
             if ( self::shouldRestrictPageContent( $services, $out ) ) {
@@ -188,13 +230,34 @@ class Hooks {
         }
     }
 
+    function isProxyUrl( url ) {
+        return typeof url === 'string' && url.indexOf( proxyScriptUrl ) !== -1;
+    }
+
+    function extractUrlFromCssImage( value ) {
+        if ( !value || typeof value !== 'string' || value === 'none' ) {
+            return null;
+        }
+
+        const match = value.match( /^url\((["']?)(.*?)\1\)$/i );
+        return match && match[ 2 ] ? match[ 2 ] : null;
+    }
+
+    function cssUrl( url ) {
+        return 'url("' + url.replace( /\\/g, '\\\\' ).replace( /"/g, '\\"' ) + '")';
+    }
+
     function rewritePreviewImage( img ) {
-        if ( !img || img.dataset.nsfwPreviewProxy === '1' ) {
+        if ( !img ) {
             return;
         }
 
         const src = img.getAttribute( 'src' ) || img.getAttribute( 'data-src' );
         if ( !src ) {
+            return;
+        }
+
+        if ( img.dataset.nsfwPreviewProxy === '1' && isProxyUrl( src ) ) {
             return;
         }
 
@@ -227,15 +290,66 @@ class Hooks {
         img.dataset.nsfwPreviewProxy = '1';
     }
 
+    function rewritePreviewBackground( element ) {
+        if ( !element || !element.style ) {
+            return;
+        }
+
+        const src = extractUrlFromCssImage( element.style.backgroundImage );
+        if ( !src ) {
+            return;
+        }
+
+        if ( element.dataset.nsfwPreviewProxy === '1' && isProxyUrl( src ) ) {
+            return;
+        }
+
+        const fileDbKey = extractFileDbKeyFromUrl( src );
+        if ( !fileDbKey ) {
+            return;
+        }
+
+        const width = element.clientWidth || element.offsetWidth || extractWidthFromUrl( src ) || 60;
+        const proxyUrl = buildProxyUrl( fileDbKey, width );
+        if ( !proxyUrl ) {
+            return;
+        }
+
+        element.style.backgroundImage = cssUrl( proxyUrl );
+        element.dataset.nsfwPreviewProxy = '1';
+    }
+
     function scan( root ) {
         const scope = root || document;
-        scope.querySelectorAll( '.cdx-typeahead-search img, .continuum-typeahead-search-container img' )
+        const imageSelector = '.cdx-typeahead-search img, .continuum-typeahead-search-container img';
+        const backgroundSelector = '.cdx-typeahead-search .cdx-thumbnail__image, ' +
+            '.continuum-typeahead-search-container .cdx-thumbnail__image';
+
+        if ( scope instanceof Element ) {
+            if ( scope.matches( imageSelector ) ) {
+                rewritePreviewImage( scope );
+            }
+            if ( scope.matches( backgroundSelector ) ) {
+                rewritePreviewBackground( scope );
+            }
+        }
+
+        scope.querySelectorAll( imageSelector )
             .forEach( rewritePreviewImage );
+        scope.querySelectorAll( backgroundSelector )
+            .forEach( rewritePreviewBackground );
     }
 
     function observe() {
         const observer = new MutationObserver( ( mutations ) => {
             for ( const m of mutations ) {
+                if ( m.type === 'attributes' ) {
+                    if ( m.target instanceof Element ) {
+                        scan( m.target );
+                    }
+                    continue;
+                }
+
                 for ( const node of m.addedNodes ) {
                     if ( !( node instanceof Element ) ) {
                         continue;
@@ -252,7 +366,9 @@ class Hooks {
 
         observer.observe( document.body, {
             childList: true,
-            subtree: true
+            subtree: true,
+            attributes: true,
+            attributeFilter: [ 'style', 'src', 'srcset', 'data-src', 'data-srcset' ]
         } );
     }
 
@@ -299,6 +415,45 @@ JS;
             && $out->getRequest()->getVal( 'action', 'view' ) === 'view'
         ) {
             $text = self::rewriteNsfwFilePageSizeLinks( $text, $title );
+        }
+    }
+
+    public static function onOutputPageAfterGetHeadLinksArray( array &$tags, OutputPage $out ): void {
+        $meta = self::buildFilteredPageImagesMetaForOutput(
+            $out,
+            MediaWikiServices::getInstance(),
+            $out->getUser()
+        );
+        if ( !$meta ) {
+            return;
+        }
+
+        foreach ( $tags as $key => $tag ) {
+            if (
+                ( is_string( $key ) && str_starts_with( $key, 'meta-og:image' ) )
+                || ( is_string( $tag ) && self::isOpenGraphImageMetaTagHtml( $tag ) )
+            ) {
+                unset( $tags[$key] );
+            }
+        }
+
+        $tags['meta-og:image'] = Html::element( 'meta', [
+            'property' => 'og:image',
+            'content' => $meta['source'],
+        ] );
+
+        if ( $meta['width'] > 0 ) {
+            $tags['meta-og:image:width'] = Html::element( 'meta', [
+                'property' => 'og:image:width',
+                'content' => (string)$meta['width'],
+            ] );
+        }
+
+        if ( $meta['height'] > 0 ) {
+            $tags['meta-og:image:height'] = Html::element( 'meta', [
+                'property' => 'og:image:height',
+                'content' => (string)$meta['height'],
+            ] );
         }
     }
 
@@ -670,6 +825,378 @@ JS;
         return ( $title && $title->inNamespace( NS_FILE ) ) ? $title : null;
     }
 
+    public static function getFilteredSearchResultThumbnail(
+        $pageIdentity,
+        ?string $fileName,
+        \MediaWiki\Search\Entity\SearchResultThumbnail $thumbnail,
+        ?int $size = null
+    ): ?\MediaWiki\Search\Entity\SearchResultThumbnail {
+        $services = MediaWikiServices::getInstance();
+        $user = RequestContext::getMain()->getUser();
+        if ( !( $user instanceof User ) ) {
+            return null;
+        }
+
+        $pageTitle = $pageIdentity instanceof \MediaWiki\Page\PageIdentity
+            ? Title::newFromPageIdentity( $pageIdentity )
+            : null;
+
+        $fileTitle = null;
+        if ( is_string( $fileName ) && $fileName !== '' ) {
+            $fileTitle = Title::newFromText( $fileName, NS_FILE );
+            if ( !$fileTitle || !$fileTitle->inNamespace( NS_FILE ) ) {
+                $fileTitle = null;
+            }
+        }
+        if ( !$fileTitle ) {
+            $fileTitle = self::resolveSearchResultThumbnailFileTitle( $thumbnail );
+        }
+
+        if (
+            $fileTitle
+            && self::shouldUsePlaceholderReplacement( $services, $fileTitle, $user )
+        ) {
+            $transformParams = self::sanitizeTransformParams( [
+                'width' => (int)( $thumbnail->getWidth() ?: $size ?: 60 ),
+                'height' => (int)( $thumbnail->getHeight() ?? 0 ),
+            ] );
+
+            return self::buildSearchResultThumbnailReplacement(
+                $services,
+                $thumbnail,
+                self::buildProxyUrlForFileTitle( $fileTitle, $transformParams ),
+                $transformParams
+            );
+        }
+
+        if ( $pageTitle instanceof Title ) {
+            $pageRequirements = self::getContentTitleVisibilityRequirements( $pageTitle );
+            if (
+                self::hasAnyNsfwRequirements( $pageRequirements )
+                && !self::userMeetsNsfwRequirements( $services, $user, $pageRequirements )
+            ) {
+                $transformParams = self::sanitizeTransformParams( [
+                    'width' => (int)( $thumbnail->getWidth() ?: $size ?: 60 ),
+                    'height' => (int)( $thumbnail->getHeight() ?? 0 ),
+                ] );
+                $placeholderUrl = self::resolvePlaceholderThumbnailUrl( $services, $transformParams );
+
+                if ( $placeholderUrl ) {
+                    return self::buildSearchResultThumbnailReplacement(
+                        $services,
+                        $thumbnail,
+                        $placeholderUrl,
+                        $transformParams
+                    );
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static function buildSearchResultThumbnailReplacement(
+        MediaWikiServices $services,
+        \MediaWiki\Search\Entity\SearchResultThumbnail $thumbnail,
+        string $url,
+        array $transformParams
+    ): ?\MediaWiki\Search\Entity\SearchResultThumbnail {
+        $placeholderTitle = self::resolvePlaceholderTitle( $services );
+        $placeholderFile = self::resolvePlaceholderFile( $services );
+        if ( !$placeholderTitle || !$placeholderFile ) {
+            return null;
+        }
+
+        [ $width, $height ] = self::resolvePlaceholderDimensions( $services, $transformParams );
+
+        return new \MediaWiki\Search\Entity\SearchResultThumbnail(
+            $placeholderFile->getMimeType(),
+            $thumbnail->getSize(),
+            $width ?: $thumbnail->getWidth(),
+            $height ?: $thumbnail->getHeight(),
+            $thumbnail->getDuration(),
+            $url,
+            $placeholderTitle->getDBkey()
+        );
+    }
+
+    private static function resolvePlaceholderThumbnailUrl(
+        MediaWikiServices $services,
+        array $transformParams
+    ): ?string {
+        $placeholderFile = self::resolvePlaceholderFile( $services );
+        if ( !$placeholderFile ) {
+            return null;
+        }
+
+        if ( $transformParams !== [] ) {
+            $thumb = $placeholderFile->transform( $transformParams );
+            if ( $thumb && !$thumb->isError() && $thumb->getUrl() ) {
+                return self::expandUrl( $services, $thumb->getUrl(), PROTO_RELATIVE );
+            }
+        }
+
+        return self::resolvePlaceholderUrl( $services );
+    }
+
+    /* ============================================================
+     *  PAGEIMAGES
+     * ========================================================== */
+
+    public static function getFilteredPageImagesApiValues(
+        string $fileName,
+        int $thumbSize,
+        ?string $lang,
+        bool $includeThumbnail,
+        bool $includeOriginal,
+        bool $includeName
+    ): ?array {
+        $services = MediaWikiServices::getInstance();
+        $fileTitle = Title::newFromText( $fileName, NS_FILE );
+        if ( !$fileTitle || !$fileTitle->inNamespace( NS_FILE ) ) {
+            return null;
+        }
+
+        $user = RequestContext::getMain()->getUser();
+        if (
+            !( $user instanceof User )
+            || !self::shouldUsePlaceholderReplacement( $services, $fileTitle, $user )
+        ) {
+            return null;
+        }
+
+        $placeholderTitle = self::resolvePlaceholderTitle( $services );
+        $placeholderFile = self::resolvePlaceholderFile( $services );
+        if ( !$placeholderTitle || !$placeholderFile ) {
+            return [];
+        }
+
+        $vals = [];
+        if ( $includeThumbnail ) {
+            $width = max( 1, $thumbSize );
+            $transformParams = [ 'width' => $width ];
+            $source = self::expandUrl(
+                $services,
+                self::buildProxyUrlForFileTitle( $fileTitle, $transformParams ),
+                PROTO_CURRENT
+            );
+
+            if ( $source ) {
+                [ $reportedWidth, $reportedHeight ] = self::resolvePlaceholderDimensions(
+                    $services,
+                    $transformParams
+                );
+                $vals['thumbnail'] = [
+                    'source' => $source,
+                    'width' => $reportedWidth,
+                    'height' => $reportedHeight,
+                ];
+            }
+        }
+
+        if ( $includeOriginal ) {
+            $source = self::expandUrl(
+                $services,
+                self::buildProxyUrlForFileTitle( $fileTitle ),
+                PROTO_CURRENT
+            );
+
+            if ( $source ) {
+                $vals['original'] = [
+                    'source' => $source,
+                    'width' => (int)$placeholderFile->getWidth(),
+                    'height' => (int)$placeholderFile->getHeight(),
+                ];
+            }
+        }
+
+        if ( $includeName ) {
+            $vals['pageimage'] = $placeholderTitle->getDBkey();
+        }
+
+        return $vals;
+    }
+
+    private static function filterPageImagesOpenGraphMeta(
+        OutputPage $out,
+        MediaWikiServices $services,
+        User $user
+    ): void {
+        $meta = self::buildFilteredPageImagesMetaForOutput( $out, $services, $user );
+        if ( !$meta ) {
+            return;
+        }
+
+        self::replaceOpenGraphImageMetaTags(
+            $out,
+            $meta['source'],
+            $meta['width'],
+            $meta['height']
+        );
+    }
+
+    private static function buildFilteredPageImagesMetaForOutput(
+        OutputPage $out,
+        MediaWikiServices $services,
+        User $user
+    ): ?array {
+        $pageImageTitle = self::resolvePageImagesFileTitleForPage( $services, $out->getTitle() );
+        if (
+            !$pageImageTitle
+            || !self::shouldUsePlaceholderReplacement( $services, $pageImageTitle, $user )
+        ) {
+            return null;
+        }
+
+        $source = self::expandUrl(
+            $services,
+            self::buildProxyUrlForFileTitle( $pageImageTitle, [ 'width' => 1200, 'height' => 1200 ] ),
+            PROTO_CANONICAL
+        );
+        if ( !$source ) {
+            return null;
+        }
+
+        [ $width, $height ] = self::resolvePlaceholderDimensions(
+            $services,
+            [ 'width' => 1200, 'height' => 1200 ]
+        );
+
+        return [
+            'source' => $source,
+            'width' => $width,
+            'height' => $height,
+        ];
+    }
+
+    private static function resolvePageImagesFileTitleForPage(
+        MediaWikiServices $services,
+        ?Title $pageTitle
+    ): ?Title {
+        if ( !$pageTitle instanceof Title ) {
+            return null;
+        }
+
+        if ( $pageTitle->inNamespace( NS_FILE ) ) {
+            $file = self::resolveRepoFile( $services, $pageTitle );
+            return ( $file && $file->exists() ) ? $pageTitle : null;
+        }
+
+        $pageId = $pageTitle->getArticleID();
+        if ( !$pageId ) {
+            return null;
+        }
+
+        try {
+            $dbr = $services->getConnectionProvider()->getReplicaDatabase();
+            $res = $dbr->newSelectQueryBuilder()
+                ->select( [ 'pp_propname', 'pp_value' ] )
+                ->from( 'page_props' )
+                ->where( [
+                    'pp_page' => (int)$pageId,
+                    'pp_propname' => [ 'page_image', 'page_image_free' ],
+                ] )
+                ->caller( __METHOD__ )
+                ->fetchResultSet();
+        } catch ( \Throwable $e ) {
+            return null;
+        }
+
+        $pageImages = [];
+        foreach ( $res as $row ) {
+            if ( is_string( $row->pp_value ) && $row->pp_value !== '' ) {
+                $pageImages[$row->pp_propname] = $row->pp_value;
+            }
+        }
+
+        $image = $pageImages['page_image'] ?? $pageImages['page_image_free'] ?? null;
+        if ( !is_string( $image ) || $image === '' ) {
+            return null;
+        }
+
+        $fileTitle = Title::newFromText( $image, NS_FILE );
+        if ( !$fileTitle || !$fileTitle->inNamespace( NS_FILE ) ) {
+            return null;
+        }
+
+        $file = self::resolveRepoFile( $services, $fileTitle );
+        return ( $file && $file->exists() ) ? $fileTitle : null;
+    }
+
+    private static function replaceOpenGraphImageMetaTags(
+        OutputPage $out,
+        string $source,
+        int $width,
+        int $height
+    ): void {
+        $filteredMetaTags = array_values( array_filter(
+            $out->getMetaTags(),
+            static function ( array $tag ): bool {
+                $name = $tag[0] ?? null;
+                return !in_array( $name, [ 'og:image', 'og:image:width', 'og:image:height' ], true );
+            }
+        ) );
+
+        $setMetaTags = \Closure::bind(
+            static function ( OutputPage $outputPage, array $metaTags ): void {
+                $outputPage->mMetatags = $metaTags;
+            },
+            null,
+            OutputPage::class
+        );
+        $setMetaTags( $out, $filteredMetaTags );
+
+        $out->addMeta( 'og:image', $source );
+        if ( $width > 0 ) {
+            $out->addMeta( 'og:image:width', (string)$width );
+        }
+        if ( $height > 0 ) {
+            $out->addMeta( 'og:image:height', (string)$height );
+        }
+    }
+
+    private static function isOpenGraphImageMetaTagHtml( string $tag ): bool {
+        $tag = strtolower( $tag );
+        return str_contains( $tag, '<meta' )
+            && (
+                str_contains( $tag, 'property="og:image' )
+                || str_contains( $tag, "property='og:image" )
+                || str_contains( $tag, 'name="og:image' )
+                || str_contains( $tag, "name='og:image" )
+            );
+    }
+
+    private static function resolvePlaceholderDimensions(
+        MediaWikiServices $services,
+        array $transformParams = []
+    ): array {
+        $placeholderFile = self::resolvePlaceholderFile( $services );
+        if ( !$placeholderFile ) {
+            return [ 0, 0 ];
+        }
+
+        if ( $transformParams !== [] ) {
+            $thumb = $placeholderFile->transform( $transformParams );
+            if ( $thumb && !$thumb->isError() ) {
+                $reportedSize = $thumb->fileIsSource() ? $placeholderFile : $thumb;
+                return [
+                    (int)$reportedSize->getWidth(),
+                    (int)$reportedSize->getHeight(),
+                ];
+            }
+        }
+
+        return [
+            (int)$placeholderFile->getWidth(),
+            (int)$placeholderFile->getHeight(),
+        ];
+    }
+
+    private static function expandUrl( MediaWikiServices $services, string $url, $proto ): ?string {
+        $expanded = $services->getUrlUtils()->expand( $url, $proto );
+        return is_string( $expanded ) && $expanded !== '' ? $expanded : null;
+    }
+
 
     /* ============================================================
      *  SPECIAL PAGES (LISTFILES / NEWFILES)
@@ -715,68 +1242,21 @@ JS;
             return;
         }
 
-        $services = MediaWikiServices::getInstance();
-        $placeholderUrl = self::resolvePlaceholderUrl( $services );
-        $currentUser = RequestContext::getMain()->getUser();
-
         foreach ( $thumbnails as $pageId => $thumbnail ) {
             if ( !$thumbnail instanceof \MediaWiki\Search\Entity\SearchResultThumbnail ) {
                 continue;
             }
 
-            $pageTitle = isset( $pageIdentities[$pageId] )
-                ? Title::newFromPageIdentity( $pageIdentities[$pageId] )
-                : null;
-
-            $pageIsNsfw = false;
-            if ( $placeholderUrl && $pageTitle instanceof Title ) {
-                $pageRequirements = self::getContentTitleVisibilityRequirements( $pageTitle );
-                $pageIsNsfw = self::hasAnyNsfwRequirements( $pageRequirements )
-                    && (
-                        !( $currentUser instanceof User )
-                        || !self::userMeetsNsfwRequirements( $services, $currentUser, $pageRequirements )
-                    );
-            }
-
-            if ( $pageIsNsfw && $placeholderUrl ) {
-                $thumbnails[$pageId] = new \MediaWiki\Search\Entity\SearchResultThumbnail(
-                    $thumbnail->getMimeType(),
-                    $thumbnail->getSize(),
-                    $thumbnail->getWidth(),
-                    $thumbnail->getHeight(),
-                    $thumbnail->getDuration(),
-                    $placeholderUrl,
-                    $thumbnail->getName()
-                );
-                continue;
-            }
-
             $fileTitle = self::resolveSearchResultThumbnailFileTitle( $thumbnail );
-            if ( !$fileTitle || !self::isFileTitleMarkedNSFW( $fileTitle ) ) {
-                continue;
-            }
-
-            $width = $thumbnail->getWidth();
-            if ( !$width && $size ) {
-                $width = (int)$size;
-            }
-
-            $transformParams = self::sanitizeTransformParams( [
-                'width' => (int)$width,
-                'height' => (int)( $thumbnail->getHeight() ?? 0 )
-            ] );
-
-            $proxyUrl = self::buildProxyUrlForFileTitle( $fileTitle, $transformParams );
-
-            $thumbnails[$pageId] = new \MediaWiki\Search\Entity\SearchResultThumbnail(
-                $thumbnail->getMimeType(),
-                $thumbnail->getSize(),
-                $thumbnail->getWidth(),
-                $thumbnail->getHeight(),
-                $thumbnail->getDuration(),
-                $proxyUrl,
-                $thumbnail->getName()
+            $filteredThumbnail = self::getFilteredSearchResultThumbnail(
+                $pageIdentities[$pageId] ?? null,
+                $fileTitle ? $fileTitle->getDBkey() : null,
+                $thumbnail,
+                $size
             );
+            if ( $filteredThumbnail ) {
+                $thumbnails[$pageId] = $filteredThumbnail;
+            }
         }
     }
 
@@ -934,7 +1414,7 @@ JS;
 
     public static function onImgAuthBeforeStream( &$title, &$path, &$name, &$result ): bool {
         // Public wikis do not reliably invoke this hook for file delivery.
-        // NsfwFilter uses its own proxy endpoint instead.
+        // This extension uses its own proxy endpoint instead.
         return true;
     }
 
@@ -1141,7 +1621,20 @@ JS;
     public static function onUserSaveOptions( $user, &$options ): void {
         if ( $user instanceof User ) {
             $services = MediaWikiServices::getInstance();
-            if ( !self::isUserAllowedToUnblur( $services, $user ) ) {
+            $birthDate = array_key_exists( self::OPT_BIRTHDATE, $options )
+                ? self::normalizeBirthDateValue( (string)$options[self::OPT_BIRTHDATE] )
+                : self::getUserBirthDateDefault( $services, $user );
+            $birthDateIsAdult = $birthDate !== '' && $birthDate !== null
+                && self::isBirthDateAtLeastMinimumAge( $birthDate );
+
+            if ( $birthDateIsAdult ) {
+                $userGroupManager = $services->getUserGroupManager();
+                if ( !in_array( 'adultreader', $userGroupManager->getUserGroups( $user ), true ) ) {
+                    $userGroupManager->addUserToGroup( $user, 'adultreader' );
+                }
+            }
+
+            if ( !$birthDateIsAdult && !self::isUserAllowedToUnblur( $services, $user ) ) {
                 $options[self::OPT_UNBLUR] = 0;
                 $options[self::OPT_UNBLUR_GORE] = 0;
                 $options[self::OPT_UNBLUR_SEXUAL] = 0;
@@ -1183,26 +1676,6 @@ JS;
         return $lookup->getOption( $user, self::OPT_BIRTHDATE_LEGACY, '' ) ?: null;
     }
 
-    private static function normalizeBirthDateValue( string $value ): ?string {
-        $value = trim( $value );
-
-        if ( preg_match( '/^\d{4}-\d{2}-\d{2}$/', $value ) ) {
-            return $value;
-        }
-        if ( preg_match( '/^\d{4}$/', $value ) ) {
-            return $value . '-01-01';
-        }
-
-        foreach ( [ 'm-d-Y', 'm/d/Y', 'n-j-Y', 'n/j/Y', 'Y/m/d' ] as $format ) {
-            $date = \DateTimeImmutable::createFromFormat( '!' . $format, $value );
-            if ( $date && $date->format( $format ) === $value ) {
-                return $date->format( 'Y-m-d' );
-            }
-        }
-
-        return null;
-    }
-
     private static function getUserBirthDateDefault( MediaWikiServices $services, User $user ): string {
         $val = self::getUserBirthDateOption( $services, $user );
         if ( !$val ) {
@@ -1216,8 +1689,7 @@ JS;
         if ( !$date ) {
             return false;
         }
-        $birth = strtotime( $date );
-        return ( time() - $birth ) >= ( self::MIN_AGE * 31557600 );
+        return self::isBirthDateAtLeastMinimumAge( $date );
     }
 
     private static function userHasUnblurRight( User $user ): bool {
@@ -1550,9 +2022,23 @@ JS;
         return $categoryTitle->getDBkey();
     }
 
-    private static function applyFilePageBlurClass( OutputPage $out, bool $userWantsUnblur ): void {
-        // File pages now rely on the NSFW proxy instead of adding client-side
-        // blur classes around the rendered image.
+    private static function applyFilePagePlaceholderClass( OutputPage $out, bool $userWantsUnblur ): void {
+        if ( $userWantsUnblur ) {
+            return;
+        }
+
+        $title = $out->getTitle();
+        if ( !$title instanceof Title || !$title->inNamespace( NS_FILE ) ) {
+            return;
+        }
+
+        $services = MediaWikiServices::getInstance();
+        if ( !self::shouldUsePlaceholderReplacement( $services, $title, $out->getUser() ) ) {
+            return;
+        }
+
+        $out->addBodyClasses( 'nsfw-filepage-placeholder' );
+        $out->addJsConfigVars( [ 'wgNSFWFilePage' => true ] );
     }
 
     /* ============================================================
@@ -1643,9 +2129,11 @@ JS;
         if ( $transformParams !== [] ) {
             $thumb = $streamFile->transform( $transformParams, File::RENDER_NOW );
             if ( $thumb instanceof \MediaTransformOutput && !$thumb->isError() ) {
-                $rawHeaders = self::buildRawStreamHeaders( $headers );
-                $thumb->streamFileWithStatus( $rawHeaders );
-                exit;
+                if ( !$thumb->fileIsSource() ) {
+                    $rawHeaders = self::buildRawStreamHeaders( $headers );
+                    $thumb->streamFileWithStatus( $rawHeaders );
+                    exit;
+                }
             }
         }
 
@@ -1893,7 +2381,7 @@ JS;
 
     private static function getProxyScriptUrl( MediaWikiServices $services ): string {
         return rtrim( (string)$services->getMainConfig()->get( 'ExtensionAssetsPath' ), '/' )
-            . '/NsfwFilter/'
+            . '/ContinuumUniverses/ContinuumNsfwFilter/'
             . self::PROXY_ENTRY_POINT;
     }
 
@@ -2111,17 +2599,32 @@ JS;
             return null;
         }
 
-        $path = urldecode( $path );
-
-        if ( preg_match(
-            '#img_auth\.php/(?:thumb/)?[0-9a-f]/[0-9a-f]{2}/([^/]+)#i',
-            $path,
-            $matches
-        ) ) {
-            return str_replace( ' ', '_', $matches[1] );
+        $path = rawurldecode( $path );
+        $segments = array_values( array_filter( explode( '/', trim( $path, '/' ) ), 'strlen' ) );
+        $count = count( $segments );
+        if ( $count < 2 ) {
+            return null;
         }
 
-        return null;
+        $imgAuthIndex = array_search( 'img_auth.php', $segments, true );
+        if ( $imgAuthIndex === false || $imgAuthIndex + 1 >= $count ) {
+            return null;
+        }
+
+        $tail = array_slice( $segments, $imgAuthIndex + 1 );
+        if ( $tail === [] ) {
+            return null;
+        }
+
+        if ( isset( $tail[0] ) && $tail[0] === 'thumb' && count( $tail ) >= 5 ) {
+            $dbKey = $tail[count( $tail ) - 2];
+        } elseif ( count( $tail ) >= 3 ) {
+            $dbKey = $tail[count( $tail ) - 1];
+        } else {
+            return null;
+        }
+
+        return str_replace( ' ', '_', $dbKey );
     }
 
     private static function rewriteNsfwMediaUrlsInHtml( string $html ): string {
@@ -2348,18 +2851,29 @@ JS;
             return null;
         }
 
-        $patterns = [
-            '#/thumb/[^/]+/[^/]+/([^/"\'\?#]+\.[a-z0-9]{2,5})/#i',
-            '#/wiki/File:([^/"\'\?#]+?\.[a-z0-9]{2,5})#i',
-            '#/([^/"\'\?#]+\.[a-z0-9]{2,5})$#i',
-        ];
+        $segments = array_values( array_filter( explode( '/', trim( $path, '/' ) ), 'strlen' ) );
+        if ( $segments === [] ) {
+            return null;
+        }
 
-        foreach ( $patterns as $pattern ) {
-            if ( preg_match( $pattern, $path, $m ) ) {
-                $dbKey = self::normalizeDbKeyFromMaybeUrlOrName( $m[1] );
-                if ( self::isPlausibleFileDbKey( $dbKey ) ) {
-                    return $dbKey;
+        if ( isset( $segments[0] ) && $segments[0] === 'wiki' && isset( $segments[1] ) ) {
+            $dbKey = self::normalizeDbKeyFromMaybeUrlOrName( $segments[1] );
+            return self::isPlausibleFileDbKey( $dbKey ) ? $dbKey : null;
+        }
+
+        if ( isset( $segments[0] ) && $segments[0] === 'images' ) {
+            if ( isset( $segments[1] ) && $segments[1] === 'thumb' ) {
+                if ( count( $segments ) < 6 ) {
+                    return null;
                 }
+
+                $dbKey = self::normalizeDbKeyFromMaybeUrlOrName( $segments[count( $segments ) - 2] );
+                return self::isPlausibleFileDbKey( $dbKey ) ? $dbKey : null;
+            }
+
+            if ( count( $segments ) >= 4 ) {
+                $dbKey = self::normalizeDbKeyFromMaybeUrlOrName( $segments[count( $segments ) - 1] );
+                return self::isPlausibleFileDbKey( $dbKey ) ? $dbKey : null;
             }
         }
 
