@@ -38,7 +38,8 @@ class Hooks {
     private const NSFW_NUDITY_CATEGORY_DBKEY = 'NSFW_Nudity'; // Category:NSFW Nudity
     private const NSFW_ANATOMICAL_CATEGORY_DBKEY = 'NSFW_Anatomical'; // Category:NSFW Anatomical
     private const NSFW_RISQUE_CATEGORY_DBKEY = 'NSFW_Risque'; // Category:NSFW Risque
-    private const X_CANONICAL_CATEGORY_DBKEY = 'X-canonical';
+    private const NSFW_TOPLESS_CATEGORY_DBKEY = 'NSFW_Topless';
+	private const X_CANONICAL_CATEGORY_DBKEY = 'X-canonical';
     private const XXX_CATEGORY_DBKEY = 'XXX';
     private const MATURITY_NONE = 'none';
     private const MATURITY_X_CANONICAL = 'X-canonical';
@@ -56,6 +57,7 @@ class Hooks {
     private const OPT_UNBLUR_NUDITY    = 'nsfwblurred_nudity';
     private const OPT_UNBLUR_ANATOMICAL = 'nsfwblurred_anatomical';
     private const OPT_UNBLUR_RISQUE    = 'nsfwblurred_risque';
+    private const OPT_UNBLUR_TOPLESS   = 'nsfwblurred_topless';
     private const OPT_BIRTHDATE        = 'nsfw_birthdate';
     private const OPT_BIRTHDATE_LEGACY = 'nsfw_birthyear';
     private const OPT_XXX_OPT_IN      = 'ccrs_xxx_opt_in';
@@ -65,6 +67,7 @@ class Hooks {
     private const PREF_NUDITY = 'nudity';
     private const PREF_ANATOMICAL = 'anatomical';
     private const PREF_RISQUE = 'risque';
+	private const PREF_TOPLESS = 'topless';
 
     private const MIN_AGE = 18;
 
@@ -1519,6 +1522,16 @@ JS;
             'validation-callback' => [ self::class, 'validateNsfwUnblurPreference' ],
         ];
 
+        $preferences[self::OPT_UNBLUR_TOPLESS] = [
+            'type'          => 'toggle',
+            'label-message' => 'tog-nsfwblurred-topless',
+            'section'       => 'rendering/files',
+            'default'       => self::getEffectiveUserCategoryPreference( $services, $user, self::PREF_TOPLESS ),
+            'disabled'      => !$canSeeNSFW,
+            'help-message'  => !$canSeeNSFW ? 'nsfwblur-pref-nsfw-access' : null,
+            'validation-callback' => [ self::class, 'validateNsfwUnblurPreference' ],
+        ];
+
         $preferences[self::OPT_XXX_OPT_IN] = [
             'type'          => 'toggle',
             'label-message' => 'ccrs-xxx-opt-in-label',
@@ -1773,7 +1786,8 @@ JS;
                     . 's' . (int)$prefs[self::PREF_SEXUAL]
                     . 'n' . (int)$prefs[self::PREF_NUDITY]
                     . 'a' . (int)$prefs[self::PREF_ANATOMICAL]
-                    . 'r' . (int)$prefs[self::PREF_RISQUE];
+                    . 'r' . (int)$prefs[self::PREF_RISQUE]
+                    . 't' . (int)$prefs[self::PREF_TOPLESS];
             }
             $confstr .= '!ccrs-x:' . (int)self::hasXConsent( RequestContext::getMain()->getRequest() );
             if ( $user instanceof User ) {
@@ -1956,6 +1970,9 @@ JS;
         ) {
             $descriptors[] = 'Sexual Nudity';
         }
+        if ( self::titleHasCategory( $title, self::NSFW_TOPLESS_CATEGORY_DBKEY ) ) {
+            $descriptors[] = 'Topless';
+        }
         if ( self::titleHasCategory( $title, self::NSFW_NUDITY_CATEGORY_DBKEY ) ) {
             $descriptors[] = 'Nudity';
         }
@@ -2027,6 +2044,7 @@ JS;
             || self::titleHasCategory( $title, self::NSFW_NUDITY_CATEGORY_DBKEY )
             || self::titleHasCategory( $title, self::NSFW_ANATOMICAL_CATEGORY_DBKEY )
             || self::titleHasCategory( $title, self::NSFW_RISQUE_CATEGORY_DBKEY )
+            || self::titleHasCategory( $title, self::NSFW_TOPLESS_CATEGORY_DBKEY )
         ) {
             return self::MATURITY_X_CANONICAL;
         }
@@ -2040,6 +2058,7 @@ JS;
             self::PREF_NUDITY,
             self::PREF_ANATOMICAL,
             self::PREF_RISQUE,
+            self::PREF_TOPLESS,
         ];
     }
 
@@ -2051,6 +2070,7 @@ JS;
             self::PREF_NUDITY => false,
             self::PREF_ANATOMICAL => false,
             self::PREF_RISQUE => false,
+            self::PREF_TOPLESS => false,
         ];
     }
 
@@ -2062,6 +2082,7 @@ JS;
             self::PREF_NUDITY => true,
             self::PREF_ANATOMICAL => true,
             self::PREF_RISQUE => true,
+            self::PREF_TOPLESS => true,
         ];
     }
 
@@ -2071,7 +2092,8 @@ JS;
             || !empty( $requirements[self::PREF_SEXUAL] )
             || !empty( $requirements[self::PREF_NUDITY] )
             || !empty( $requirements[self::PREF_ANATOMICAL] )
-            || !empty( $requirements[self::PREF_RISQUE] );
+            || !empty( $requirements[self::PREF_RISQUE] )
+            || !empty( $requirements[self::PREF_TOPLESS] );
     }
 
     private static function userHasEnabledAllNsfwPreferences( array $preferences ): bool {
@@ -2096,6 +2118,8 @@ JS;
                 return self::OPT_UNBLUR_ANATOMICAL;
             case self::PREF_RISQUE:
                 return self::OPT_UNBLUR_RISQUE;
+            case self::PREF_TOPLESS:
+                return self::OPT_UNBLUR_TOPLESS;
             default:
                 return null;
         }
@@ -2206,6 +2230,9 @@ JS;
         }
         if ( self::titleHasCategory( $fileTitle, self::NSFW_RISQUE_CATEGORY_DBKEY ) ) {
             $requirements[self::PREF_RISQUE] = true;
+        }
+        if ( self::titleHasCategory( $fileTitle, self::NSFW_TOPLESS_CATEGORY_DBKEY ) ) {
+            $requirements[self::PREF_TOPLESS] = true;
         }
         return $requirements;
     }

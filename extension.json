@@ -1,7 +1,7 @@
 {
   "name": "Continuum NSFW Filter",
-  "version": "2.6.0",
-  "author": "OnikaGPT 4o, Christian Daniel Jensen, ChatGPT-5.2",
+  "version": "3.0.0",
+  "author": "Onika, Christian Daniel Jensen, Codex-Luna-6",
   "url": "https://continuum-universes-wiki.com/Extension:ContinuumNsfwFilter",
   "license-name": "GPL-3.0-or-later",
   "descriptionmsg": "nsfwblur-desc",

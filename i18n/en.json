@@ -19,6 +19,7 @@
     "tog-nsfwblurred-nudity": "Show NSFW nudity",
     "tog-nsfwblurred-anatomical": "Show NSFW anatomical detail",
     "tog-nsfwblurred-risque": "Show NSFW risque content",
+    "tog-nsfwblurred-topless": "Show NSFW topless content",
     "nsfwblur-pref-nsfw-age": "You must be at least 18 years old (based on your profile) to change this setting.",
     "nsfwblur-pref-nsfw-access": "You must have the nsfw-unblur permission and be at least 18 years old to change this setting.",
     "nsfwblur-birthdate-label": "Birth date (used for NSFW gating)",
